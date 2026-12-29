@@ -16,6 +16,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -26,7 +27,10 @@ extern "C" int  opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *s
 extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 extern "C" void opd2515_vfs_fw_close(void *handle);
 extern "C" void opd2515_dpu_als_backlight_pct(int pct);
+extern "C" void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv);
+extern "C" void opd2515_dpu_als_backlight_cancel(void);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
+extern "C" uint32_t opd2515_dpu_get_backlight_dbv(void);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 
@@ -336,15 +340,27 @@ __attribute__((noinline))
 static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag) {
     if (!gSns) return;
     if (opd2515_buttons_is_screen_off()) {
+        if (gSnsLock) IOLockLock(gSnsLock);
         gSns->alsState.lastRawMilliLux = rawMilliLux;
+        if (gSnsLock) IOLockUnlock(gSnsLock);
         return;
     }
-    const uint32_t livePct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
-    uint32_t nextPct = 0u;
-    if (opd2515_aux::autoBrightnessUpdate(gSns->alsState, rawMilliLux, livePct, tMs, &nextPct)) {
-        opd2515_dpu_als_backlight_pct(static_cast<int>(nextPct));
-        sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> bl=%u%% (target=%u%%)\r\n",
-                             srcTag, rawMilliLux, gSns->alsState.compMilliLux, nextPct, gSns->alsState.targetPct);
+    const uint32_t liveDbv = opd2515_dpu_get_backlight_dbv();
+    uint32_t targetDbv = 0u;
+    int32_t compMlux = 0;
+    uint32_t targetPct = 0u;
+    bool changed = false;
+    if (gSnsLock) IOLockLock(gSnsLock);
+    changed = opd2515_aux::autoBrightnessSmoothTarget(gSns->alsState, rawMilliLux, liveDbv, tMs, &targetDbv);
+    if (changed) {
+        compMlux = gSns->alsState.compMilliLux;
+        targetPct = gSns->alsState.targetPct;
+    }
+    if (gSnsLock) IOLockUnlock(gSnsLock);
+    if (changed) {
+        opd2515_dpu_als_backlight_dbv(targetDbv);
+        sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> ramp dbv=%u->%u (target=%u%%)\r\n",
+                             srcTag, rawMilliLux, compMlux, liveDbv, targetDbv, targetPct);
     }
 }
 
@@ -714,6 +730,7 @@ static void frpcRecvCb(void *, const uint8_t *data, uint32_t len) {
     gSns->frpcRsp[pd].ctx = ctx;
     gSns->frpcRsp[pd].ret = ret;
     __atomic_fetch_add(&gSns->frpcRsp[pd].seq, 1u, __ATOMIC_ACQ_REL);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gSns->frpcRsp[pd].seq)));
 }
 
 // ---- SMMU compute-cb@1 (CB9+, dma-coherent AttrIndx=1, SID 0x1003/0x80 & 0x1043/0x20) ----
@@ -1070,7 +1087,15 @@ static int32_t frpcInvokePd(uint32_t pd, uint32_t clientId, uint32_t handle, uin
         }
         if (stopReqPtr && __atomic_load_n(stopReqPtr, __ATOMIC_ACQUIRE)) return INT32_MIN;
         if (!keepWaitingOnStop && (nowMs() - t0) >= waitMs) return INT32_MIN;
-        IOSleep(keepWaitingOnStop ? 5 : 2);
+        // frpcRecvCb wakes this when an answer has come. The time limit is for the stop request and for waitMs; the listener, which waits day and
+        // night (keepWaitingOnStop), needs only the first.
+        const event_t come = reinterpret_cast<event_t>(const_cast<uint32_t *>(&rsp.seq));
+        assert_wait_timeout(come, THREAD_UNINT, keepWaitingOnStop ? 250 : 2, NSEC_PER_MSEC);
+        if (__atomic_load_n(&rsp.seq, __ATOMIC_ACQUIRE) != seq) {   // between the look above and here: nobody wakes us for that one again
+            (void)clear_wait(current_thread(), THREAD_AWAKENED);
+            continue;
+        }
+        (void)thread_block(THREAD_CONTINUE_NULL);
     }
 }
 
@@ -2433,10 +2458,23 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
 
 extern "C" int opd2515_sensors_set_als_enable(int enable) {
     if (!gSns) return 0;
+    bool haveSeed = false;
+    int32_t seedRaw = 0;
     if (gSnsLock) IOLockLock(gSnsLock);
     gSns->alsState.enabled = (enable != 0);
-    if (enable != 0) gSns->alsState.anchorMilliLux = -1;
+    if (enable != 0) {
+        gSns->alsState.anchorMilliLux = -1;
+        if (gSns->activeAlsKind >= 0 && gSns->slots[gSns->activeAlsKind].samples > 0u) {
+            haveSeed = true;
+            seedRaw = gSns->alsState.lastRawMilliLux;
+        }
+    }
     if (gSnsLock) IOLockUnlock(gSnsLock);
+    if (haveSeed) {
+        processAlsReading(seedRaw, nowMs(), "enable");
+    } else if (enable == 0) {
+        opd2515_dpu_als_backlight_cancel();
+    }
     return 1;
 }
 

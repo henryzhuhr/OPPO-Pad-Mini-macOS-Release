@@ -157,6 +157,13 @@ FIRMWARE_MAGICS: dict[str, bytes] = {
     "regdb.bin": bytes.fromhex("14ba1400"),
 }
 
+# Alternate known header prefixes for newer ColorOS releases (kept separate so
+# FIRMWARE_MAGICS stays dict[str, bytes] for existing callers/tests).
+FIRMWARE_ALT_MAGICS: dict[str, tuple[bytes, ...]] = {
+    # ColorOS OPD2515_17.0.0.104(CN01) gen80900_sqe.fw (124,948 B)
+    "gen80900_sqe.fw": (bytes.fromhex("0000000007013101047a0001"),),
+}
+
 FALLBACK_TARGET_CONDITIONALS_H = """\
 #ifndef __TARGETCONDITIONALS__
 #define __TARGETCONDITIONALS__
@@ -1182,8 +1189,9 @@ def extract_firmwares_from_kernel(
     blob = kernel_path.read_bytes()
     extracted: list[str] = []
     for fname, dst, variants in needed:
-        magic = FIRMWARE_MAGICS.get(fname)
-        if not magic:
+        primary_magic = FIRMWARE_MAGICS.get(fname)
+        magics = tuple(m for m in (primary_magic, *FIRMWARE_ALT_MAGICS.get(fname, ())) if m)
+        if not magics:
             continue
         sizes = sorted({
             int(v[1])
@@ -1193,21 +1201,24 @@ def extract_firmwares_from_kernel(
         if not sizes:
             continue
         found_bytes: bytes | None = None
-        pos = 0
-        while True:
-            pos = blob.find(magic, pos)
-            if pos < 0:
-                break
-            for sz in sizes:
-                if pos + sz <= len(blob):
-                    cand = blob[pos : pos + sz]
-                    digest = hashlib.sha256(cand).hexdigest()
-                    if matches_pin_fn(variants, digest, sz):
-                        found_bytes = cand
-                        break
+        for magic in magics:
+            pos = 0
+            while True:
+                pos = blob.find(magic, pos)
+                if pos < 0:
+                    break
+                for sz in sizes:
+                    if pos + sz <= len(blob):
+                        cand = blob[pos : pos + sz]
+                        digest = hashlib.sha256(cand).hexdigest()
+                        if matches_pin_fn(variants, digest, sz):
+                            found_bytes = cand
+                            break
+                if found_bytes is not None:
+                    break
+                pos += 1
             if found_bytes is not None:
                 break
-            pos += 1
         if found_bytes is not None:
             dst.parent.mkdir(parents=True, exist_ok=True)
             tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
@@ -1369,6 +1380,75 @@ def _ensure_cmake_and_ninja(workspace: Path, dl_dir: Path, progress: ProgressFn 
     return cmake_bin, ninja_bin
 
 
+def mtools_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a subprocess env for mtools (`mformat`/`mmd`/`mcopy`) that avoids the macOS `LC_ALL=C`
+    bug in Homebrew mtools 4.0.51 where `-v UNIXNU_ESP` emits an invalid LFN entry (Issue #340).
+
+    Only overrides locale for the mtools child process; leaves host/XNU build locales untouched.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    if sys.platform != "darwin":
+        return env
+    cur = (env.get("LC_ALL") or env.get("LC_CTYPE") or env.get("LANG") or "").strip()
+    if cur and ("utf-8" in cur.lower() or "utf8" in cur.lower()):
+        return env
+    chosen = "en_US.UTF-8"
+    try:
+        r = subprocess.run(["/usr/bin/locale", "-a"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            avail = {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+            for cand in ("en_US.UTF-8", "C.UTF-8", "UTF-8"):
+                if cand in avail:
+                    chosen = cand
+                    break
+            else:
+                utf8 = sorted(x for x in avail if x.lower().endswith(".utf-8"))
+                if utf8:
+                    chosen = utf8[0]
+    except Exception:
+        pass
+    env["LC_ALL"] = chosen
+    env["LANG"] = chosen
+    return env
+
+
+def probe_mformat_healthy(mformat_bin: str | Path, env: dict[str, str] | None = None) -> tuple[bool, str]:
+    """Probe whether `mformat -F -v UNIXNU_ESP` creates a FAT32 image accepted by macOS `fsck_msdos -n`.
+
+    Uses `env` verbatim when provided (or `os.environ` when omitted) so callers can test
+    specific locales such as `LC_ALL=C` without silent env rewriting. Never raises on
+    broken/unexecutable/timed-out binaries; returns `(False, reason)` instead.
+    """
+    run_env = dict(os.environ if env is None else env)
+    try:
+        with tempfile.TemporaryDirectory(prefix="opd-mformat-probe-") as td:
+            img = Path(td) / "probe.fat"
+            img.write_bytes(b"\x00" * (36 * 1024 * 1024))
+            r = subprocess.run(
+                [str(mformat_bin), "-i", str(img), "-F", "-v", "UNIXNU_ESP", "::"],
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if r.returncode != 0:
+                return False, f"mformat rc={r.returncode}: {(r.stderr or r.stdout).strip()}"
+            fsck = Path("/sbin/fsck_msdos")
+            if sys.platform == "darwin" and fsck.is_file():
+                f = subprocess.run(
+                    [str(fsck), "-n", str(img)],
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if f.returncode != 0:
+                    return False, f"fsck_msdos rc={f.returncode}: {(f.stderr or f.stdout).strip()}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    return True, "ok"
+
+
 def _ensure_dtc_and_mtools(workspace: Path, dl_dir: Path, progress: ProgressFn | None) -> tuple[Path, Path]:
     jobs = str(max(1, os.cpu_count() or 4))
     dtc_bin = discover_tool(workspace, "dtc")
@@ -1394,6 +1474,16 @@ def _ensure_dtc_and_mtools(workspace: Path, dl_dir: Path, progress: ProgressFn |
 
     mformat_bin = discover_tool(workspace, "mformat")
     mcopy_bin = discover_tool(workspace, "mcopy")
+    if mformat_bin and mcopy_bin:
+        # Probe under LC_ALL=C (the strict XNU build locale) so Homebrew mtools 4.0.51
+        # is detected as broken and replaced with pinned mtools 4.0.48 (Issue #340).
+        c_probe_env = dict(os.environ)
+        c_probe_env["LC_ALL"] = "C"
+        c_probe_env["LANG"] = "C"
+        ok_mf, _reason_mf = probe_mformat_healthy(mformat_bin, env=c_probe_env)
+        if not ok_mf:
+            mformat_bin = None
+            mcopy_bin = None
     if not (mformat_bin and mcopy_bin):
         spec = PINNED_TOOLS["mtools"]
         arc = download_verified(spec["urls"], dl_dir / spec["filename"], spec["sha256"],

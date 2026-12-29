@@ -90,7 +90,7 @@ cd OPPO-Pad-Mini-macOS-Release
 ## 第 2 步：备份 GPT、无损缩小 `userdata` 并划出 `p16 unixnu`
 
 > [!WARNING]
-> **高危改盘步骤**：请先核对本机真实容量 `adb shell df -h /data` 与 `adb shell su -c "blockdev --getsize64 /dev/block/sda /dev/block/by-name/userdata"`，确保电量 `>= 50%`、数据线稳固、个人资料已备份！
+> **高危改盘步骤**：请先核对本机真实容量 `adb shell df -h /data` 与 `adb shell su -c "blockdev --getsize64 /dev/block/sda; blockdev --getsize64 /dev/block/by-name/userdata"`（注意：Android toybox `blockdev` 每次只接受 1 个参数），确保电量 `>= 50%`、数据线稳固、个人资料已备份！
 
 **512 GB 与 12+256 GB 推荐分区方案对照**（均已为后续脱线双系统预留 `512 MiB` `p17 unixnu_esp` 余量）：
 
@@ -109,7 +109,7 @@ cd OPPO-Pad-Mini-macOS-Release
 mkdir -p backup-gpt-orig
 adb shell su -c '
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-primary.orig bs=4096 count=6
-  LAST_LBA=$(($(blockdev --getsize64 /dev/block/sda) / 4096))
+  LAST_LBA=$(blockdev --getsize64 /dev/block/sda | awk "{print int(\$1 / 4096)}")
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-backup.orig bs=4096 skip=$((LAST_LBA - 5)) count=5
   blockdev --getsize64 /dev/block/sda
   blockdev --getsize64 /dev/block/by-name/userdata
@@ -168,7 +168,7 @@ PY
 
 #### 2.2.2 在原厂 Android（Root）下在线收缩 F2FS 并复核边界
 
-1. 静态编译 ARM64 Linux 版 `f2fs-shrink`（Android NDK 示例：`aarch64-linux-android34-clang -O2 -static -o f2fs-shrink f2fs-shrink.c`，或 Linux 下 `aarch64-linux-musl-gcc -O2 -static`），推入平板并探测当前状态：
+1. 静态编译 ARM64 Linux 版 `f2fs-shrink`（Android NDK 示例：`aarch64-linux-android34-clang -O2 -static -o f2fs-shrink f2fs-shrink.c`；Linux 下 `aarch64-linux-musl-gcc -O2 -static`；Apple Silicon Mac 免 NDK 也可直接用独立版 Zig：`zig cc -target aarch64-linux-musl -O2 -static -o f2fs-shrink f2fs-shrink.c`），推入平板并探测当前状态：
    ```bash
    adb push f2fs-shrink /data/local/tmp/f2fs-shrink
    adb shell su -c 'chmod 700 /data/local/tmp/f2fs-shrink && /data/local/tmp/f2fs-shrink probe /dev/block/by-name/userdata'
@@ -238,7 +238,8 @@ adb reboot
 ```bash
 adb shell su -c '
   ls -l /dev/block/by-name/unixnu
-  blockdev --getsize64 /dev/block/by-name/userdata /dev/block/by-name/unixnu
+  blockdev --getsize64 /dev/block/by-name/userdata
+  blockdev --getsize64 /dev/block/by-name/unixnu
   sgdisk --verify /dev/block/sda
   /data/local/tmp/f2fs-shrink probe /dev/block/by-name/userdata
 '
@@ -395,6 +396,13 @@ bash scripts/check_prereqs.sh --data-gib 128
    按提示输入 `INIT-DATA` 确认。脚本会先通过 `fastboot_guard.py` 拦截误进的 ABL Fastboot / `fastbootd`，再基于本地构建的 `out/opd2515-stage6b.img` 在临时目录生成带 `data-reset=1` 的一次性镜像并执行 `fastboot boot`（绝不修改原镜像）；发送完成后会自动复检设备是否真正离开 Fastboot——**若设备仍停留在 Fastboot，必须立即停止，严禁重复执行 `--init-data` 或反复强制重启！**
 3. 约 20–30 秒后，平板自动亮屏进入 **原生 macOS 27.3 桌面**（初始账户与密码均为 **`macos`**），同时 `p16 unixnu` 中段持久化 `SHNGDATA` APFS Data 卷已建盘落盘！
 
+> **首次亮屏若停在锁屏密码框且手边没有实体键盘（尚未安装 `OPDTouchControl` 虚拟键盘）**：
+> - 保持 USB-C 数据线连接，在 Mac 宿主机仓库根目录运行：
+>   ```bash
+>   python3 scripts/usb_console.py --kbd
+>   ```
+> - 先轻点平板屏幕确认密码框已获得焦点，宿主机保持**英文输入法**且不要切换终端窗口，直接键入 `macos` 并按回车即可解锁；输入完成后先按 **`Ctrl + ]`**，松开后再按 **`q`** 退出键盘转发（安装 `OPDTouchControl` 后即可在桌面与锁屏直接使用触摸虚拟键盘）。
+
 > **从第二次启动开始，绝对不要再加 `--init-data`！** 以后每次联机启动只需执行普通的 `bash scripts/boot_macos.sh`，你的所有 macOS 文件、App 和设置都会跨重启永久保留。
 
 ---
@@ -402,6 +410,10 @@ bash scripts/check_prereqs.sh --data-gib 128
 ## 第 7 步：部署外置固件与开源随行交互套件
 
 进入 macOS 27.3 桌面后，通过 USB-C 单线复合网卡 `en1`（IPv6 Link-Local）或连上 Wi-Fi 后的 SSH 登录平板（用户名 `macos`，密码 `macos`）：
+
+> **SSH 连接前置条件提醒**：
+> - 宿主机看到 USB-C 虚拟网卡（`en1`）与平板开启 SSH 服务是**两个独立条件**。若 `ssh` 返回 `Connection refused`，请先在平板上打开 **「系统设置 → 通用 → 共享」**，临时启用 **「远程登录」**（建议限制为仅允许 `macos` 用户），完成固件与随行套件部署后如无远程需求可关闭。
+> - 首次运行 `opd-hw-check --doctor` 若提示 `rtcValid=0`（系统时钟尚未校时），连上 Wi-Fi 联网自动校时并在 **「系统设置 → 通用 → 日期与时间」** 核对时区即可。
 
 ### 7.1 拷贝第 4 步提取的运行期固件与音频资源（硬解 + 自动旋屏 + Smart PA / OplusAudioX + 本机 OTA）
 

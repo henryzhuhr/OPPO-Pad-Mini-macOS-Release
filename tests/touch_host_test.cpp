@@ -1688,6 +1688,61 @@ static void testVirtualTrackpadTapPolicyPreventsMacosClickingLockout() {
     }
 }
 
+// Issue 255: the pointer goes to the finger once, when the first finger lands and macOS gets the frame.
+static void testPointerFirstOncePerTouch() {
+    PointerFirst p = {};
+    assert(!pointerFirst(p, 0u, true));                                      // nothing on the glass
+    assert(pointerFirst(p, 1u, true));                                       // lands
+    for (int i = 0; i < 20; ++i) assert(!pointerFirst(p, 1u, true));         // rests or moves: a drag must not drag the pointer along
+    assert(!pointerFirst(p, 2u, true) && !pointerFirst(p, 1u, true));        // a second finger comes and goes: still the same touch
+    assert(!pointerFirst(p, 0u, true));                                      // lifts
+    assert(pointerFirst(p, 1u, true));                                       // the next tap
+    assert(!pointerFirst(p, 0u, true) && !pointerFirst(p, 2u, true) && !pointerFirst(p, 1u, true));   // two at once: a gesture
+    assert(!pointerFirst(p, 0u, true));
+    assert(!pointerFirst(p, 1u, false) && !pointerFirst(p, 1u, true));       // kept from macOS when it landed: not later either
+    assert(!pointerFirst(p, 0u, true) && pointerFirst(p, 1u, true));
+    assert(!pointerFirst(p, 1u, false) && !pointerFirst(p, 0u, false) && pointerFirst(p, 1u, true));   // lifted while a pen was near: the next tap counts
+}
+
+// Suite 23: Curtain Lock edge-gesture suppression preserves full 1:1 bottom-bezel direct touch
+// and blocks accidental Cmd+Opt+D Dock toggle in both kModeTouch and kModeTrackpad.
+static void testCurtainLockSuppressesBottomEdgeSystemGestures() {
+    // 23a. kModeTouch with enableDirectSystemGestures=false -> bottom-bezel upward swipe passes
+    //      through 100% uninterrupted (suppressDirectTouch=false, cancelDirectTouch=false, no Dock/MC key)
+    {
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg.enableDirectSystemGestures = false;
+        int32_t x = 840, id = 0;
+        for (int i = 0; i < 12; ++i) {
+            int32_t y = 2505 - i * 30; // starts inside 48px bottom bezel (2520 - 48 = 2472) -> rises 330px
+            GestureOutput go = processGestureFrame(g, kModeTouch, 1, &x, &y, &id, 1000u + static_cast<uint32_t>(i * 8));
+            assert(!go.suppressDirectTouch);
+            assert(!go.cancelDirectTouch);
+            assert(go.keyAction == kGestKeyNone);
+        }
+        GestureOutput up = processGestureFrame(g, kModeTouch, 0, nullptr, nullptr, nullptr, 1120u);
+        assert(!up.suppressDirectTouch);
+        assert(up.keyAction == kGestKeyNone);
+    }
+
+    // 23b. kModeTrackpad with enableDirectSystemGestures=false -> bottom-edge upward drag does NOT
+    //      emit kGestKeyDockToggle (Cmd+Opt+D) while locked
+    {
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg.enableDirectSystemGestures = false;
+        int32_t x = 840, id = 0;
+        for (int i = 0; i < 10; ++i) {
+            int32_t y = 2505 - i * 24;
+            GestureOutput go = processGestureFrame(g, kModeTrackpad, 1, &x, &y, &id, 2000u + static_cast<uint32_t>(i * 8));
+            assert(go.keyAction == kGestKeyNone);
+        }
+        GestureOutput up = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 2100u);
+        assert(up.keyAction == kGestKeyNone);
+    }
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1710,6 +1765,8 @@ int main() {
     testGoodixHbpHeaderResetAndSpiPlan();
     testKernelGestureActionSeqNoStaleReplay();
     testVirtualTrackpadTapPolicyPreventsMacosClickingLockout();
-    printf("PASS: touch_host_test (21/21 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy 100%% GREEN)\n");
+    testPointerFirstOncePerTouch();
+    testCurtainLockSuppressesBottomEdgeSystemGestures();
+    printf("PASS: touch_host_test (23/23 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy + pointer first + curtain edge suppress 100%% GREEN)\n");
     return 0;
 }

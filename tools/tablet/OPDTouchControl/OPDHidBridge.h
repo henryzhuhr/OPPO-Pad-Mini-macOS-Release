@@ -17,6 +17,17 @@ typedef struct {
 FOUNDATION_EXPORT void OPDObserveIdleLock(void (^handler)(void));
 FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 
+// Private SkyLight space bridge used only while the native Aqua lock screen is active.
+// The OPD keyboard remains the rendered view and HID path. This controller only gives
+// that view a lock-screen-visible window space.
+@class NSWindow;
+@interface OPDLockScreenSpaceController : NSObject
+- (nullable instancetype)initWithUUID:(NSString *)uuid;
+- (nullable NSWindow *)makeWindowWithContentRect:(NSRect)rect;
+- (BOOL)opdAttachPanel:(NSWindow *)panel;
+- (void)opdDetachPanel:(NSWindow *)panel;
+@end
+
 @interface OPDTouchBridge : NSObject
 
 @property (nonatomic, readonly) uint32_t mode; // 1=touch, 2=mouse, 4=trackpad
@@ -62,6 +73,7 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 @property (nonatomic, readonly) BOOL rotationLocked;
 @property (nonatomic, readonly) BOOL dynamicVolumeKeys;
 @property (nonatomic, readonly) BOOL rotationAnimation;
+@property (nonatomic, readonly) BOOL rotationHUD;
 @property (nonatomic, readonly) int32_t imuOrient; // -1 unknown, or 0..3
 @property (nonatomic, readonly) uint32_t imuOrientSeq;
 
@@ -115,6 +127,7 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 - (void)toggleRotationLock;
 - (void)setDynamicVolumeKeysValue:(BOOL)v;
 - (void)setRotationAnimationValue:(BOOL)v;
+- (void)setRotationHUDValue:(BOOL)v;
 - (void)resetExternalDisplaysToUpright;
 
 // Zero-TCC 0->1 / 1->0 single-finger touch edge observer for OPD2515 GT9966 TouchScreen (0x27c6:0x9966).
@@ -125,6 +138,10 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 // A cancelled frame means a system gesture took ownership; never treat it as a normal lift.
 @property (nonatomic, copy, nullable) void (^onDirectTouchFrame)(const OPDTouchContact *contacts, NSUInteger count, BOOL cancelled);
 
+// Dedicated 120Hz lock-screen curtain touch observer (independent of OPDTouchSession protection
+// pause, so the 120Hz GPU Curtain Lock tracks 1-finger upward swipes across 100% of the screen).
+@property (nonatomic, copy, nullable) void (^onCurtainTouchFrame)(const OPDTouchContact *contacts, NSUInteger count, BOOL cancelled);
+
 // Virtual Keyboard zero-TCC Feature Report ID 7 injection & 2D physical sensor direct-touch rect
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count;
 - (BOOL)sendConsumerTap:(uint16_t)usage;
@@ -133,6 +150,8 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 - (BOOL)syncLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg;
 - (BOOL)syncSecondaryLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg;
 - (BOOL)clearDirectTouchRect;
+// Pause/resume kernel direct-touch edge system gestures while Curtain Lock is active (Feature Report 7 op=6).
+- (BOOL)setCurtainLockActive:(BOOL)locked;
 
 + (void)postRemoteCommand:(NSString *)notificationName object:(nullable NSString *)obj;
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis
